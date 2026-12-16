@@ -1,7 +1,7 @@
 #include <errno.h>
 #include <signal.h>
 #include <stddef.h>
-#include "signals_handler.h"
+#include "signals_handlers.h"
 
 volatile sig_atomic_t sig1_close_flag = 0;
 volatile sig_atomic_t sig2_boost_flag = 0;
