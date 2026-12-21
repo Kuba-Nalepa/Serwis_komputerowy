@@ -1,9 +1,9 @@
-#ifndef SIGNALS_HANDLER_H
-#define SIGNALS_HANDLER_H
+#ifndef SIGNALS_HANDLERS_H
+#define SIGNALS_HANDLERS_H
 
 #include <signal.h>
 #include <sys/types.h>
-#include "ipcs.h"
+#include "ipc.h"
 
 #define SIG_CLOSE_STATION SIGUSR1
 #define SIG_BOOST_STATION SIGUSR2
