@@ -1,4 +1,3 @@
-/* include/repair_ipc.h */
 #ifndef IPC_H
 #define IPC_H
 
@@ -22,8 +21,9 @@ enum {
     SEM_STATION_1 = 6,
     SEM_STATION_2 = 7,
     SEM_STATION_3 = 8,
-    SEM_CLIENT_BASE = 9,
-    SEM_TOTAL_COUNT = SEM_CLIENT_BASE + MAX_CLIENTS
+    SEM_CLIENT_NOTIFY_BASE = 9,
+    SEM_CLIENT_REPLY_BASE = SEM_CLIENT_NOTIFY_BASE + MAX_CLIENTS,
+    SEM_TOTAL_COUNT = SEM_CLIENT_REPLY_BASE + MAX_CLIENTS
 };
 
 typedef enum {
@@ -63,6 +63,7 @@ typedef struct {
     double estimated_cost;
     bool quote_accepted;
     bool extra_accepted;
+    bool extra_decision_ready;
     int assigned_station;
     JobState state;
 } ClientJob;

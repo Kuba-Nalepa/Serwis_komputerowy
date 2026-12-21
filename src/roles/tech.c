@@ -1,4 +1,3 @@
-/* src/tech.c */
 #include <errno.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -8,11 +7,9 @@
 #include "ipc.h"
 #include "signals_handlers.h"
 
-/* Declared in src/ipc_init.c */
 extern int sem_wait_simple(int semid, int sem_num);
 extern int sem_post_simple(int semid, int sem_num);
 
-/* Simple thread-safe log helper using SEM_MUTEX_LOG */
 static void log_tech_event(SharedState *state, FILE *log_fp, int station_idx, const char *msg) {
     if (!state || !log_fp) return;
 
@@ -20,17 +17,23 @@ static void log_tech_event(SharedState *state, FILE *log_fp, int station_idx, co
 
     time_t now = time(NULL);
     struct tm tm_info;
-    localtime_r(&now, &tm_info);
+    if (localtime_r(&now, &tm_info) == NULL) {
+        perror("localtime_r");
+    }
+
     char time_str[16];
     strftime(time_str, sizeof(time_str), "%H:%M:%S", &tm_info);
 
     fprintf(log_fp, "[%s] [TECH_%d] %s\n", time_str, station_idx + 1, msg);
-    fflush(log_fp);
+    if (fflush(log_fp) != 0) {
+        perror("fflush");
+    }
 
-    sem_post_simple(state->semid, SEM_MUTEX_LOG);
+    if (sem_post_simple(state->semid, SEM_MUTEX_LOG) < 0) {
+        perror("sem_post_simple SEM_MUTEX_LOG");
+    }
 }
 
-/* Compute repair duration with 50% speed boost when enabled */
 static int calc_repair_time(int base_minutes, SpeedMode mode) {
     if (base_minutes < 1) base_minutes = 1;
     if (mode == SPEED_BOOSTED) {
@@ -40,7 +43,20 @@ static int calc_repair_time(int base_minutes, SpeedMode mode) {
     return base_minutes;
 }
 
-/* Handle signals 1-4 for a given repair station */
+static bool is_fire_active(SharedState *state) {
+    int semid = state->semid;
+    while (sem_wait_simple(semid, SEM_MUTEX_STATE) == 1) {}
+    if (sig4_fire_flag) {
+        sig4_fire_flag = 0;
+        state->fire_alert = true;
+    }
+    bool fire = state->fire_alert;
+    if (sem_post_simple(semid, SEM_MUTEX_STATE) < 0) {
+        perror("sem_post_simple SEM_MUTEX_STATE");
+    }
+    return fire;
+}
+
 static void process_signals(SharedState *state, int station_idx, FILE *log_fp) {
     int semid = state->semid;
     char buf[256];
@@ -115,7 +131,31 @@ static void process_signals(SharedState *state, int station_idx, FILE *log_fp) {
     sem_post_simple(semid, SEM_MUTEX_STATE);
 }
 
-/* Main loop for an IT technician at repair station 0..3 */
+static bool sleep_interruptible_ms(SharedState *state, int total_ms) {
+    int elapsed_ms = 0;
+    while (elapsed_ms < total_ms) {
+        if (is_fire_active(state)) {
+            return false;
+        }
+        int step_ms = (total_ms - elapsed_ms < 20) ? (total_ms - elapsed_ms) : 20;
+        struct timespec ts = {
+            .tv_sec = step_ms / 1000,
+            .tv_nsec = (long)(step_ms % 1000) * 1000000L
+        };
+        while (nanosleep(&ts, &ts) == -1) {
+            if (errno != EINTR) {
+                perror("nanosleep");
+                return false;
+            }
+            if (is_fire_active(state)) {
+                return false;
+            }
+        }
+        elapsed_ms += step_ms;
+    }
+    return true;
+}
+
 void tech_run(SharedState *state, int station_idx, FILE *log_fp) {
     if (!state || station_idx < 0 || station_idx >= NUM_STATIONS) return;
 
@@ -135,7 +175,11 @@ void tech_run(SharedState *state, int station_idx, FILE *log_fp) {
         RepairStation *st = &state->stations[station_idx];
         if (st->queue_len == 0) {
             sem_post_simple(semid, SEM_MUTEX_STATE);
-            if (sem_wait_simple(semid, station_sem) < 0) break;
+            int w = sem_wait_simple(semid, station_sem);
+            if (w < 0) {
+                perror("sem_wait_simple station");
+                break;
+            }
             continue;
         }
 
@@ -150,6 +194,8 @@ void tech_run(SharedState *state, int station_idx, FILE *log_fp) {
         ClientJob *job = &state->jobs[job_idx];
         job->state = JOB_IN_REPAIR;
         job->assigned_station = station_idx;
+        job->extra_decision_ready = false;
+        job->extra_accepted = false;
 
         int client_id = job->client_id;
         int base_min = job->estimated_minutes;
@@ -159,70 +205,68 @@ void tech_run(SharedState *state, int station_idx, FILE *log_fp) {
         snprintf(msg, sizeof(msg), "Starting repair for client #%d (%d base min).", client_id, base_min);
         log_tech_event(state, log_fp, station_idx, msg);
 
-        /* Simulated repair delay in short chunks to stay responsive to fire signal */
-        int total_ms = calc_repair_time(base_min, mode) * 50;
-        int elapsed_ms = 0;
-        bool aborted = false;
-
-        while (elapsed_ms < total_ms) {
-            while (sem_wait_simple(semid, SEM_MUTEX_STATE) == 1) {}
-            bool fire = state->fire_alert || sig4_fire_flag;
-            if (sig4_fire_flag) {
-                sig4_fire_flag = 0;
-                state->fire_alert = true;
-                fire = true;
-            }
-            sem_post_simple(semid, SEM_MUTEX_STATE);
-
-            if (fire) {
-                aborted = true;
-                break;
-            }
-
-            struct timespec ts = { .tv_sec = 0, .tv_nsec = 20000000L };
-            nanosleep(&ts, NULL);
-            elapsed_ms += 20;
-        }
-
-        if (aborted) {
+        if (!sleep_interruptible_ms(state, calc_repair_time(base_min, mode) * 50)) {
             log_tech_event(state, log_fp, station_idx, "Repair interrupted by signal 4 (fire).");
             break;
         }
 
-        /* Around 20% chance of discovering an extra fault during diagnostics */
+        bool aborted = false;
+
         if ((rand() % 100) < 20) {
+            int client_slot = client_id % MAX_CLIENTS;
+            int notify_sem = SEM_CLIENT_NOTIFY_BASE + client_slot;
+            int reply_sem = SEM_CLIENT_REPLY_BASE + client_slot;
+
             while (sem_wait_simple(semid, SEM_MUTEX_STATE) == 1) {}
             if (!state->fire_alert && state->service_count > 0) {
                 job->extra_service_id = (job->service_id + 1) % state->service_count;
+                job->extra_decision_ready = false;
+                job->extra_accepted = false;
                 job->state = JOB_EXTRA_FAULT_PENDING;
                 int extra_min = state->services[job->extra_service_id].base_minutes;
                 sem_post_simple(semid, SEM_MUTEX_STATE);
 
-                snprintf(msg, sizeof(msg), "Found extra fault for client #%d; waiting for client decision.", client_id);
+                if (sem_post_simple(semid, notify_sem) < 0) {
+                    perror("sem_post_simple notify_sem");
+                }
+
+                snprintf(msg, sizeof(msg), "Found extra fault for client #%d; waiting for reply.", client_id);
                 log_tech_event(state, log_fp, station_idx, msg);
 
-                int client_sem = SEM_CLIENT_BASE + (client_id % MAX_CLIENTS);
-                while (sem_wait_simple(semid, client_sem) == 1) {
-                    while (sem_wait_simple(semid, SEM_MUTEX_STATE) == 1) {}
-                    bool f = state->fire_alert;
-                    sem_post_simple(semid, SEM_MUTEX_STATE);
-                    if (f) {
+                while (true) {
+                    int r = sem_wait_simple(semid, reply_sem);
+                    if (r < 0) {
+                        perror("sem_wait_simple reply_sem");
                         aborted = true;
                         break;
                     }
-                }
 
-                if (!aborted) {
                     while (sem_wait_simple(semid, SEM_MUTEX_STATE) == 1) {}
+                    if (sig4_fire_flag) {
+                        sig4_fire_flag = 0;
+                        state->fire_alert = true;
+                    }
+                    bool fire = state->fire_alert;
+                    bool ready = job->extra_decision_ready;
                     bool accepted = job->extra_accepted;
                     SpeedMode cur_mode = st->speed_mode;
                     sem_post_simple(semid, SEM_MUTEX_STATE);
 
-                    if (accepted) {
-                        int extra_ms = calc_repair_time(extra_min, cur_mode) * 50;
-                        struct timespec ts = { .tv_sec = extra_ms / 1000, .tv_nsec = (extra_ms % 1000) * 1000000L };
-                        nanosleep(&ts, NULL);
-                        log_tech_event(state, log_fp, station_idx, "Extra repair completed.");
+                    if (fire) {
+                        aborted = true;
+                        break;
+                    }
+                    if (ready) {
+                        if (accepted) {
+                            if (!sleep_interruptible_ms(state, calc_repair_time(extra_min, cur_mode) * 50)) {
+                                aborted = true;
+                                break;
+                            }
+                            log_tech_event(state, log_fp, station_idx, "Extra repair completed.");
+                        } else {
+                            log_tech_event(state, log_fp, station_idx, "Client declined extra repair.");
+                        }
+                        break;
                     }
                 }
             } else {
@@ -230,9 +274,11 @@ void tech_run(SharedState *state, int station_idx, FILE *log_fp) {
             }
         }
 
-        if (aborted) break;
+        if (aborted) {
+            log_tech_event(state, log_fp, station_idx, "Technician aborted due to signal 4 (fire) or IPC error.");
+            break;
+        }
 
-        /* Hand off completed repair form to cashier/service desk */
         while (sem_wait_simple(semid, SEM_MUTEX_STATE) == 1) {}
         job->state = JOB_READY_TO_PAY;
         if (state->pay_queue_len < MAX_CLIENTS) {
@@ -246,9 +292,16 @@ void tech_run(SharedState *state, int station_idx, FILE *log_fp) {
             st->open = false;
             st->close_after_job = false;
         }
+        int client_slot = client_id % MAX_CLIENTS;
+        int notify_sem = SEM_CLIENT_NOTIFY_BASE + client_slot;
         sem_post_simple(semid, SEM_MUTEX_STATE);
 
-        sem_post_simple(semid, SEM_CASHIER);
+        if (sem_post_simple(semid, SEM_CASHIER) < 0) {
+            perror("sem_post_simple SEM_CASHIER");
+        }
+        if (sem_post_simple(semid, notify_sem) < 0) {
+            perror("sem_post_simple notify_sem");
+        }
 
         snprintf(msg, sizeof(msg), "Finished repair for client #%d and sent form to payment queue.", client_id);
         log_tech_event(state, log_fp, station_idx, msg);

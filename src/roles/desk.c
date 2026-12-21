@@ -1,10 +1,9 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <time.h>
-#include "ipcs.h"
-#include "signals_handler.h"
+#include "ipc.h"
+#include "signals_handlers.h"
 
-/* Declared in src/ipc_init.c */
 extern int sem_wait_simple(int semid, int sem_num);
 extern int sem_post_simple(int semid, int sem_num);
 
@@ -15,26 +14,31 @@ static void log_desk_event(SharedState *state, FILE *log_fp, int desk_idx, const
 
     time_t now = time(NULL);
     struct tm tm_info;
-    localtime_r(&now, &tm_info);
+    if (localtime_r(&now, &tm_info) == NULL) {
+        perror("localtime_r");
+    }
+
     char time_str[16];
     strftime(time_str, sizeof(time_str), "%H:%M:%S", &tm_info);
 
     fprintf(log_fp, "[%s] [DESK_%d] %s\n", time_str, desk_idx + 1, msg);
-    fflush(log_fp);
+    if (fflush(log_fp) != 0) {
+        perror("fflush");
+    }
 
-    sem_post_simple(state->semid, SEM_MUTEX_LOG);
+    if (sem_post_simple(state->semid, SEM_MUTEX_LOG) < 0) {
+        perror("sem_post_simple SEM_MUTEX_LOG");
+    }
 }
 
-/* Map allowed brands to repair stations 0..3; return -1 for unsupported brands */
 static int station_for_brand(char brand) {
-    if (brand == 'A' || brand == 'E') return 0; /* Station 1 */
-    if (brand == 'I') return 1;              /* Station 2 */
-    if (brand == 'O') return 2;              /* Station 3 */
+    if (brand == 'A' || brand == 'E') return 0;    /* Station 1 */
+    if (brand == 'I') return 1;                 /* Station 2 */
+    if (brand == 'O') return 2;                 /* Station 3 */
     if (brand == 'U' || brand == 'Y') return 3; /* Station 4 */
     return -1;
 }
 
-/* Brand Y is accepted only if no brand U is currently waiting/in-repair for station 4 */
 static bool is_brand_u_present(const SharedState *state) {
     const RepairStation *s4 = &state->stations[3];
     if (s4->busy && s4->current_job_idx >= 0 && s4->current_job_idx < state->job_count) {
@@ -51,7 +55,6 @@ static bool is_brand_u_present(const SharedState *state) {
     return false;
 }
 
-/* Main loop for a customer service desk worker (desk 0 or 1) */
 void desk_run(SharedState *state, int desk_idx, FILE *log_fp) {
     if (!state || desk_idx < 0 || desk_idx >= NUM_DESKS) return;
 
@@ -61,7 +64,10 @@ void desk_run(SharedState *state, int desk_idx, FILE *log_fp) {
 
     while (true) {
         int w = sem_wait_simple(semid, desk_sem);
-        if (w < 0) break;
+        if (w < 0) {
+            perror("sem_wait_simple desk_sem");
+            break;
+        }
 
         while (sem_wait_simple(semid, SEM_MUTEX_STATE) == 1) {}
         if (sig4_fire_flag) {
@@ -97,20 +103,23 @@ void desk_run(SharedState *state, int desk_idx, FILE *log_fp) {
         char brand = job->brand;
         int est_min = job->estimated_minutes;
         int st_idx = station_for_brand(brand);
-        int client_sem = SEM_CLIENT_BASE + (client_id % MAX_CLIENTS);
 
-        /* Check supported brands and brand Y condition against brand U */
+        int client_slot = client_id % MAX_CLIENTS;
+        int notify_sem = SEM_CLIENT_NOTIFY_BASE + client_slot;
+        int reply_sem = SEM_CLIENT_REPLY_BASE + client_slot;
+
         if (st_idx < 0 || (brand == 'Y' && is_brand_u_present(state))) {
             job->state = JOB_REJECTED;
             sem_post_simple(semid, SEM_MUTEX_STATE);
 
             snprintf(msg, sizeof(msg), "Rejected client #%d (brand %c): unsupported brand or brand U active.", client_id, brand);
             log_desk_event(state, log_fp, desk_idx, msg);
-            sem_post_simple(semid, client_sem);
+            if (sem_post_simple(semid, notify_sem) < 0) {
+                perror("sem_post_simple notify_sem");
+            }
             continue;
         }
 
-        /* Check target station status and daily work hours limit */
         RepairStation *target_st = &state->stations[st_idx];
         if (!target_st->open || state->remaining_work_min < est_min || target_st->queue_len >= MAX_QUEUE_LEN) {
             job->state = JOB_REJECTED;
@@ -118,17 +127,30 @@ void desk_run(SharedState *state, int desk_idx, FILE *log_fp) {
 
             snprintf(msg, sizeof(msg), "Rejected client #%d (brand %c): station closed or work hours limit exceeded.", client_id, brand);
             log_desk_event(state, log_fp, desk_idx, msg);
-            sem_post_simple(semid, client_sem);
+            if (sem_post_simple(semid, notify_sem) < 0) {
+                perror("sem_post_simple notify_sem");
+            }
             continue;
         }
 
-        /* Send quote to client and wait for acceptance/rejection */
         job->state = JOB_QUOTED;
         sem_post_simple(semid, SEM_MUTEX_STATE);
-        sem_post_simple(semid, client_sem);
+        if (sem_post_simple(semid, notify_sem) < 0) {
+            perror("sem_post_simple notify_sem");
+        }
 
         bool aborted = false;
-        while (sem_wait_simple(semid, client_sem) == 1) {
+        while (true) {
+            int r = sem_wait_simple(semid, reply_sem);
+            if (r < 0) {
+                perror("sem_wait_simple reply_sem");
+                aborted = true;
+                break;
+            }
+            if (r == 0) {
+                break;
+            }
+
             while (sem_wait_simple(semid, SEM_MUTEX_STATE) == 1) {}
             bool f = state->fire_alert || sig4_fire_flag;
             if (sig4_fire_flag) {
@@ -144,7 +166,7 @@ void desk_run(SharedState *state, int desk_idx, FILE *log_fp) {
         }
 
         if (aborted) {
-            log_desk_event(state, log_fp, desk_idx, "Desk interrupted by signal 4 (fire).");
+            log_desk_event(state, log_fp, desk_idx, "Desk interrupted by signal 4 (fire) or IPC error.");
             break;
         }
 
@@ -163,7 +185,6 @@ void desk_run(SharedState *state, int desk_idx, FILE *log_fp) {
             continue;
         }
 
-        /* Reserve work minutes and enqueue job for the repair station */
         state->remaining_work_min -= est_min;
         job->assigned_station = st_idx;
         job->state = JOB_QUEUED_REPAIR;
@@ -175,7 +196,9 @@ void desk_run(SharedState *state, int desk_idx, FILE *log_fp) {
         }
         sem_post_simple(semid, SEM_MUTEX_STATE);
 
-        sem_post_simple(semid, SEM_STATION_0 + st_idx);
+        if (sem_post_simple(semid, SEM_STATION_0 + st_idx) < 0) {
+            perror("sem_post_simple station_sem");
+        }
 
         snprintf(msg, sizeof(msg), "Accepted client #%d (brand %c) for station %d (%d min reserved).", client_id, brand, st_idx + 1, est_min);
         log_desk_event(state, log_fp, desk_idx, msg);
